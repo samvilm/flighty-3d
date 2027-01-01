@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Flighty 3D - Flights Animation (v46_10)</title>
+  <title>Flighty 3D - Flights Animation (v46_12)</title>
   <style>
     :root {
       --bg: #050811;
@@ -1998,18 +1998,45 @@
         if (activeFlight) {
           const kFrom = endpointCityGroupKey(activeFlight.fromName, activeFlight.fromCode, activeFlight.fromCc);
           const kTo = endpointCityGroupKey(activeFlight.toName, activeFlight.toCode, activeFlight.toCc);
-          revealedKeys.add(kFrom);
-          if (!state.hasStarted && state.currentIndex === 0 && state.flightProgress === 0) {
-            statusByKey.set(kFrom, "active");
-          } else {
-            revealedKeys.add(kTo);
-            if (statusByKey.get(kFrom) !== "visited") {
-              statusByKey.set(kFrom, state.currentIndex === 0 && state.flightProgress === 0 ? "active" : "visited");
+          const inDisconnectedPreFadeIn =
+            state.handoffActive &&
+            (state.handoffPhase === "fadeOut" || state.handoffPhase === "moveCam");
+
+          if (inDisconnectedPreFadeIn && state.handoffFromFlight) {
+            const prevFrom = endpointCityGroupKey(
+              state.handoffFromFlight.fromName,
+              state.handoffFromFlight.fromCode,
+              state.handoffFromFlight.fromCc
+            );
+            const prevTo = endpointCityGroupKey(
+              state.handoffFromFlight.toName,
+              state.handoffFromFlight.toCode,
+              state.handoffFromFlight.toCc
+            );
+            revealedKeys.add(prevFrom);
+            revealedKeys.add(prevTo);
+            statusByKey.set(prevTo, "active");
+
+            if (state.handoffPhase === "moveCam") {
+              revealedKeys.add(kFrom);
+              if (statusByKey.get(kFrom) !== "visited") {
+                statusByKey.set(kFrom, "active");
+              }
             }
-            if (state.flightProgress >= 0.995) {
-              statusByKey.set(kTo, "visited");
-            } else if (statusByKey.get(kTo) !== "visited") {
-              statusByKey.set(kTo, "active");
+          } else {
+            revealedKeys.add(kFrom);
+            if (!state.hasStarted && state.currentIndex === 0 && state.flightProgress === 0) {
+              statusByKey.set(kFrom, "active");
+            } else {
+              revealedKeys.add(kTo);
+              if (statusByKey.get(kFrom) !== "visited") {
+                statusByKey.set(kFrom, state.currentIndex === 0 && state.flightProgress === 0 ? "active" : "visited");
+              }
+              if (state.flightProgress >= 0.995) {
+                statusByKey.set(kTo, "visited");
+              } else if (statusByKey.get(kTo) !== "visited") {
+                statusByKey.set(kTo, "active");
+              }
             }
           }
         }
@@ -2123,6 +2150,13 @@
           lastBuiltFlightsRef = state.flights;
           lastBuiltScale = state.planeScale;
         }
+        // During a disconnected handoff (fadeOut / moveCam), hide the newly-completed
+        // previous flight's path? No, wait: "I saw the second trip path flash before the cam was able to move from sjd to cun."
+        // During handoff (fadeOut & moveCam), the active flight is cur (CUN->IAH) with t=0, so active trail is empty.
+        // Why did the second trip path flash? Because if handoffActive is true, we should make sure
+        // activeCompletedTrailMesh and activeLeadingTrailMesh are cleared AND completedPathMeshes
+        // don't include any future/handoff arcs. Also during fadeOut/moveCam, keep pathsGroup clean
+        // for the incoming disconnected flight.
 
         const cur = state.flights[state.currentIndex];
         if (cur) {
@@ -2191,7 +2225,9 @@
             airplane.quaternion.setFromRotationMatrix(rotMat);
           }
 
-          if (t > 0.004) {
+          if (state.handoffActive && (state.handoffPhase === "fadeOut" || state.handoffPhase === "moveCam")) {
+            clearActiveTrailMesh();
+          } else if (t > 0.004) {
             const bucket = Math.max(1, Math.min(100, Math.ceil(t * 100)));
             const needsRebuild =
               !activeCompletedTrailMesh ||
@@ -3316,6 +3352,7 @@
                 state.handoffFromFlight = prevFlight;
                 state.handoffToFlight = nextFlight;
                 state.handoffPlaneOpacity = 1;
+                clearActiveTrailMesh();
               }
             }
             renderFlightList();
