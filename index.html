@@ -1784,8 +1784,9 @@
         overlay.classList.toggle("recording-center", Boolean(state.showOverlay && inExportView));
         if (state.showOverlay && inExportView) {
           const rect = computeCropRect();
-          const exportTopPx = rect.top + (64 + Math.round(EXPORT_H * 0.15)) * rect.scale;
-          overlay.style.top = exportTopPx.toFixed(1) + "px";
+          const liftPx = state.preview9x16 ? rect.height * 0.05 : 0;
+          const exportTopPx = rect.top + (64 + Math.round(EXPORT_H * 0.15)) * rect.scale - liftPx;
+          overlay.style.top = Math.max(8, exportTopPx).toFixed(1) + "px";
           overlay.style.transform = "translateX(-50%) scale(" + Math.max(0.45, Math.min(1, rect.scale * 1.65)).toFixed(3) + ")";
           overlay.style.transformOrigin = "top center";
         } else {
