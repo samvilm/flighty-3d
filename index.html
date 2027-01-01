@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Flighty 3D - Flights Animation</title>
+  <title>Flighty 3D - Flights Animation (v46_10)</title>
   <style>
     :root {
       --bg: #050811;
@@ -336,6 +336,32 @@
       cursor: pointer;
     }
 
+    .mode-toggle {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      padding: 3px;
+      border-radius: 10px;
+      background: rgba(2, 6, 23, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+    }
+
+    .mode-toggle button {
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .mode-toggle button.active {
+      background: rgba(14, 116, 144, 0.65);
+      color: #f8fafc;
+    }
+
     .file-label input {
       display: none;
     }
@@ -555,17 +581,23 @@
         <span class="section-label">Flights</span>
         <span class="flight-list-meta" id="flight-list-count">0 flights</span>
       </div>
-      <label class="file-label">
-        Choose File (e.g. FlightyExport-2026-12-31.csv)
-        <input id="csv-file-input" type="file" accept=".csv,text/csv" />
-      </label>
-      <textarea id="csv-paste-area" placeholder="Or paste Flighty CSV rows here (Date,Airline,Flight,From,To,Canceled...)"></textarea>
-      <div class="btn-row">
-        <button id="btn-import-paste" type="button">Load Pasted CSV</button>
-        <button id="btn-reset-default" type="button">Reset Default</button>
+      <div class="mode-toggle" role="tablist" aria-label="Flight input mode">
+        <button id="btn-mode-import" type="button" class="active" role="tab" aria-selected="true">Import Flights</button>
+        <button id="btn-mode-manual" type="button" role="tab" aria-selected="false">Enter Manually</button>
+      </div>
+      <div id="import-mode-pane">
+        <label class="file-label">
+          Choose File (e.g. FlightyExport-2026-12-31.csv)
+          <input id="csv-file-input" type="file" accept=".csv,text/csv" />
+        </label>
+      </div>
+      <div id="manual-mode-pane" style="display: none; flex-direction: column; gap: 8px;">
+        <textarea id="csv-paste-area" placeholder="HND,BKK&#10;BKK,LHR,PPT&#10;NAN,AKL"></textarea>
+        <button id="btn-import-paste" type="button">Load Flights</button>
       </div>
       <div class="status-box" id="import-status-box"></div>
       <div class="flight-list" id="flight-list" role="list"></div>
+      <button id="btn-reset-default" type="button">Reset Default</button>
     </div>
 
     <div class="panel-section">
@@ -610,7 +642,7 @@
       "use strict";
 
       // -----------------------------------------------------------------------
-      // 1. Airport & Country Lookup Helpers
+      // 1. Airport & Country Lookup Helpers + Dynamic Public Resolver
       // -----------------------------------------------------------------------
       const AIRPORT_DB = {
         // North America
@@ -690,12 +722,68 @@
         "brazil": "BR", "br": "BR"
       };
 
+      const DYNAMIC_CACHE_KEY = "flighty3d_dynamic_airports_v1";
+      let dynamicAirportIndex = null;
+      let dynamicIndexPromise = null;
+
+      function loadPersistedAirportCache() {
+        try {
+          const raw = localStorage.getItem(DYNAMIC_CACHE_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object") {
+            Object.entries(parsed).forEach(([code, entry]) => {
+              if (entry && typeof entry.lat === "number" && typeof entry.lon === "number" && !AIRPORT_DB[code]) {
+                AIRPORT_DB[code] = entry;
+              }
+            });
+          }
+        } catch (_) {}
+      }
+
+      function persistAirportCache() {
+        try {
+          const subset = {};
+          Object.entries(AIRPORT_DB).forEach(([code, entry]) => {
+            if (entry && entry._dynamic) subset[code] = entry;
+          });
+          localStorage.setItem(DYNAMIC_CACHE_KEY, JSON.stringify(subset));
+        } catch (_) {}
+      }
+
+      loadPersistedAirportCache();
+
+      const regionNames =
+        typeof Intl !== "undefined" && typeof Intl.DisplayNames === "function"
+          ? new Intl.DisplayNames(["en"], { type: "region" })
+          : null;
+
+      function countryCodeToName(cc) {
+        if (!cc || !/^[A-Z]{2}$/.test(cc)) return "";
+        try {
+          return regionNames ? regionNames.of(cc) || cc : cc;
+        } catch (_) {
+          return cc;
+        }
+      }
+
       function countryCodeToFlag(cc) {
         if (!cc || typeof cc !== "string") return "🌍";
         const code = cc.trim().toUpperCase();
         if (!/^[A-Z]{2}$/.test(code)) return "🌍";
         const A = 0x1F1E6;
         return String.fromCodePoint(A + (code.charCodeAt(0) - 65), A + (code.charCodeAt(1) - 65));
+      }
+
+      function normalizeCityKey(cityName, countryCode) {
+        const city = String(cityName || "")
+          .trim()
+          .toLowerCase()
+          .replace(/\b(metro|metropolitan|greater|city)\b/g, " ")
+          .replace(/[^a-z0-9]+/g, " ")
+          .trim();
+        const cc = String(countryCode || "").trim().toUpperCase();
+        return { city, cc };
       }
 
       function resolveCountryCode(countryOrCode, iataCode) {
@@ -710,6 +798,96 @@
           if (entry && entry.cc) return entry.cc;
         }
         return "";
+      }
+
+      async function buildDynamicAirportIndex() {
+        if (dynamicAirportIndex) return dynamicAirportIndex;
+        if (dynamicIndexPromise) return dynamicIndexPromise;
+
+        dynamicIndexPromise = (async () => {
+          const index = new Map();
+
+          // Primary source: mwgg/Airports JSON (ICAO -> { iata, lat, lon, city, country })
+          try {
+            const res = await fetch("https://raw.githubusercontent.com/mwgg/Airports/master/airports.json");
+            if (res.ok) {
+              const data = await res.json();
+              Object.entries(data).forEach(([icao, info]) => {
+                if (!info || typeof info.lat !== "number" || typeof info.lon !== "number") return;
+                const cc = String(info.country || "").trim().toUpperCase();
+                const entry = {
+                  city: info.city || info.name || icao,
+                  country: countryCodeToName(cc) || cc,
+                  cc,
+                  lat: info.lat,
+                  lon: info.lon,
+                  _dynamic: true
+                };
+                const icaoKey = String(icao || "").trim().toUpperCase();
+                if (icaoKey) index.set(icaoKey, entry);
+                const iataKey = String(info.iata || "").trim().toUpperCase();
+                if (iataKey) index.set(iataKey, entry);
+              });
+              dynamicAirportIndex = index;
+              return index;
+            }
+          } catch (_) {}
+
+          // Fallback source: datasets/airport-codes CSV
+          try {
+            const res = await fetch("https://raw.githubusercontent.com/datasets/airport-codes/master/data/airport-codes.csv");
+            if (res.ok) {
+              const text = await res.text();
+              const rows = parseCsvRows(text);
+              if (rows.length > 1) {
+                const headers = rows[0].map(normalizeHeader);
+                const iIdent = headers.indexOf("ident");
+                const iIata = headers.indexOf("iata_code");
+                const iCity = headers.indexOf("municipality");
+                const iCc = headers.indexOf("iso_country");
+                const iCoord = headers.indexOf("coordinates");
+                for (let r = 1; r < rows.length; r++) {
+                  const cols = rows[r];
+                  const coords = String(cols[iCoord] || "").split(",").map((n) => parseFloat(n.trim()));
+                  if (coords.length < 2 || !Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) continue;
+                  const cc = String(cols[iCc] || "").trim().toUpperCase();
+                  const entry = {
+                    city: (cols[iCity] || cols[iIata] || cols[iIdent] || "").trim(),
+                    country: countryCodeToName(cc) || cc,
+                    cc,
+                    lat: coords[1],
+                    lon: coords[0],
+                    _dynamic: true
+                  };
+                  const ident = String(cols[iIdent] || "").trim().toUpperCase();
+                  const iata = String(cols[iIata] || "").trim().toUpperCase();
+                  if (ident) index.set(ident, entry);
+                  if (iata) index.set(iata, entry);
+                }
+              }
+            }
+          } catch (_) {}
+
+          dynamicAirportIndex = index;
+          return index;
+        })();
+
+        return dynamicIndexPromise;
+      }
+
+      async function resolveAirportEntry(code) {
+        const clean = String(code || "").trim().toUpperCase();
+        if (!clean) return null;
+        if (AIRPORT_DB[clean]) return AIRPORT_DB[clean];
+
+        const index = await buildDynamicAirportIndex();
+        const found = index.get(clean);
+        if (found) {
+          AIRPORT_DB[clean] = found;
+          persistAirportCache();
+          return found;
+        }
+        return null;
       }
 
       const DEFAULT_FLIGHTS = [
@@ -783,6 +961,52 @@
         return dir.multiplyScalar(r);
       }
 
+      function computeEquidistantCityCentroid(points) {
+        if (!Array.isArray(points) || points.length === 0) {
+          return { lat: 0, lon: 0 };
+        }
+        if (points.length === 1) {
+          return { lat: points[0].lat, lon: points[0].lon };
+        }
+        const sum = new THREE.Vector3(0, 0, 0);
+        points.forEach((pt) => {
+          sum.add(latLonToUnitVector(pt.lat, pt.lon));
+        });
+        if (sum.lengthSq() < 1e-8) {
+          return { lat: points[0].lat, lon: points[0].lon };
+        }
+        const centroidDir = sum.normalize();
+        // Spherical geometric median (Weiszfeld on unit sphere) so the tag is
+        // equidistant in angular distance across 2 or more airports in the same city.
+        let current = centroidDir.clone();
+        for (let iter = 0; iter < 16; iter++) {
+          const num = new THREE.Vector3(0, 0, 0);
+          let denom = 0;
+          let exactHit = null;
+          for (let i = 0; i < points.length; i++) {
+            const p = latLonToUnitVector(points[i].lat, points[i].lon);
+            const dot = Math.max(-1, Math.min(1, current.dot(p)));
+            const ang = Math.acos(dot);
+            if (ang < 1e-5) {
+              exactHit = p;
+              break;
+            }
+            const tangent = p.clone().sub(current.clone().multiplyScalar(dot));
+            const weight = 1 / ang;
+            num.addScaledVector(tangent, weight);
+            denom += weight;
+          }
+          if (exactHit) {
+            current = exactHit;
+            break;
+          }
+          if (denom <= 1e-9) break;
+          const step = num.multiplyScalar(1 / denom);
+          current = current.clone().add(step).normalize();
+        }
+        return unitVectorToLatLon(current);
+      }
+
       function getArcPoint3D(flight, t, radius) {
         const clampedT = Math.max(0, Math.min(1, t));
         const v1 = latLonToUnitVector(flight.fromLat, flight.fromLon);
@@ -805,44 +1029,8 @@
         return dir.clone().multiplyScalar(r);
       }
 
-      function getArcLatLngAlt(flight, t) {
-        const clampedT = Math.max(0, Math.min(1, t));
-        const φ1 = flight.fromLat * DEG2RAD;
-        const λ1 = flight.fromLon * DEG2RAD;
-        const φ2 = flight.toLat * DEG2RAD;
-        const λ2 = flight.toLon * DEG2RAD;
-
-        const v1 = new THREE.Vector3(
-          Math.cos(φ1) * Math.cos(λ1),
-          Math.sin(φ1),
-          Math.cos(φ1) * Math.sin(λ1)
-        ).normalize();
-
-        const v2 = new THREE.Vector3(
-          Math.cos(φ2) * Math.cos(λ2),
-          Math.sin(φ2),
-          Math.cos(φ2) * Math.sin(λ2)
-        ).normalize();
-
-        const omega = Math.acos(Math.max(-1, Math.min(1, v1.dot(v2))));
-        let dir;
-        if (omega < 1e-5) {
-          dir = v1.clone();
-        } else {
-          const sinOmega = Math.sin(omega);
-          const w1 = Math.sin((1 - clampedT) * omega) / sinOmega;
-          const w2 = Math.sin(clampedT * omega) / sinOmega;
-          dir = v1.clone().multiplyScalar(w1).add(v2.clone().multiplyScalar(w2)).normalize();
-        }
-
-        const lat = Math.asin(Math.max(-1, Math.min(1, dir.y))) * RAD2DEG;
-        const lng = Math.atan2(dir.z, dir.x) * RAD2DEG;
-        const alt = Math.max(MIN_SURFACE_ALTITUDE, 4 * clampedT * (1 - clampedT) * (flight.altitude || 0));
-        return { lat, lng, alt };
-      }
-
       // -----------------------------------------------------------------------
-      // 3. RFC-4180 CSV Parser & Flighty Compatibility
+      // 3. RFC-4180 CSV Parser & Flighty Compatibility (Async Dynamic Lookup)
       // -----------------------------------------------------------------------
       function parseCsvRows(text) {
         const rows = [];
@@ -896,10 +1084,10 @@
         return String(h || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
       }
 
-      function parseFlightsFromCsvText(csvText) {
+      async function parseFlightsFromCsvText(csvText, onLookupProgress) {
         const rows = parseCsvRows(csvText);
         if (rows.length < 2) {
-          throw new Error("CSV must include a header row and at least one flight row.");
+          throw new Error("CSV must include a header row (e.g. From,To) and at least one flight row.");
         }
 
         const headers = rows[0].map(normalizeHeader);
@@ -925,7 +1113,12 @@
         const cFlight = idx(["flight", "flight_number", "code", "airline_flight"]);
         const cCanceled = idx(["canceled", "cancelled", "is_canceled", "is_cancelled"]);
 
-        const validFlights = [];
+        if (cFromCode === -1 || cToCode === -1) {
+          throw new Error("CSV must include From and To airport code columns.");
+        }
+
+        const candidateRows = [];
+        const missingCodes = new Set();
         let skipped = 0;
         let canceledCount = 0;
 
@@ -933,7 +1126,6 @@
           const cols = rows[r];
           const get = (i) => (i >= 0 && i < cols.length ? cols[i].trim() : "");
 
-          // Filter out canceled flights (only include canceled = false)
           if (cCanceled !== -1) {
             const canceledVal = get(cCanceled).toLowerCase();
             if (canceledVal !== "" && canceledVal !== "false" && canceledVal !== "0" && canceledVal !== "no") {
@@ -944,6 +1136,28 @@
 
           const rawFrom = get(cFromCode).toUpperCase();
           const rawTo = get(cToCode).toUpperCase();
+          if (rawFrom && !AIRPORT_DB[rawFrom]) missingCodes.add(rawFrom);
+          if (rawTo && !AIRPORT_DB[rawTo]) missingCodes.add(rawTo);
+          candidateRows.push({ r, get, rawFrom, rawTo });
+        }
+
+        let dynamicResolvedCount = 0;
+        if (missingCodes.size > 0) {
+          if (typeof onLookupProgress === "function") {
+            onLookupProgress("Looking up " + missingCodes.size + " unknown airport code(s)...");
+          }
+          await Promise.all(
+            Array.from(missingCodes).map(async (code) => {
+              const entry = await resolveAirportEntry(code);
+              if (entry) dynamicResolvedCount++;
+            })
+          );
+        }
+
+        const validFlights = [];
+
+        for (const item of candidateRows) {
+          const { r, get, rawFrom, rawTo } = item;
           const dbFrom = AIRPORT_DB[rawFrom];
           const dbTo = AIRPORT_DB[rawTo];
 
@@ -1000,7 +1214,129 @@
           throw new Error("No valid non-canceled flights with coordinates found in CSV.");
         }
 
-        return { flights: validFlights, skipped, canceledCount };
+        return { flights: validFlights, skipped, canceledCount, dynamicResolvedCount };
+      }
+
+      async function parseManualTripsText(rawText, onLookupProgress) {
+        const rows = parseCsvRows(rawText);
+        if (rows.length === 0) {
+          throw new Error("Enter at least one trip line (e.g. HND,BKK or BKK,LHR,PPT).");
+        }
+
+        const trips = [];
+        const codesNeeded = new Set();
+
+        for (let r = 0; r < rows.length; r++) {
+          const rawCells = rows[r].map((c) => c.trim()).filter(Boolean);
+          if (rawCells.length < 2) continue;
+
+          if (
+            r === 0 &&
+            rawCells.length === 2 &&
+            normalizeHeader(rawCells[0]) === "from" &&
+            normalizeHeader(rawCells[1]) === "to"
+          ) {
+            continue;
+          }
+
+          const codes = rawCells.map((c) => c.toUpperCase());
+          codes.forEach((code) => {
+            if (!AIRPORT_DB[code]) codesNeeded.add(code);
+          });
+          trips.push({ tripIndex: trips.length, codes });
+        }
+
+        if (trips.length === 0) {
+          throw new Error("Each trip line needs at least 2 airport codes (e.g. HND,BKK or BKK,LHR,PPT).");
+        }
+
+        let dynamicResolvedCount = 0;
+        if (codesNeeded.size > 0) {
+          if (typeof onLookupProgress === "function") {
+            onLookupProgress("Looking up " + codesNeeded.size + " unknown airport code(s)...");
+          }
+          await Promise.all(
+            Array.from(codesNeeded).map(async (code) => {
+              const entry = await resolveAirportEntry(code);
+              if (entry) dynamicResolvedCount++;
+            })
+          );
+        }
+
+        const flights = [];
+        let skipped = 0;
+
+        for (const trip of trips) {
+          const legCount = trip.codes.length - 1;
+          for (let i = 0; i < legCount; i++) {
+            const rawFrom = trip.codes[i];
+            const rawTo = trip.codes[i + 1];
+            const dbFrom = AIRPORT_DB[rawFrom];
+            const dbTo = AIRPORT_DB[rawTo];
+
+            if (!dbFrom || !dbTo || !isValidLatLon(dbFrom.lat, dbFrom.lon) || !isValidLatLon(dbTo.lat, dbTo.lon)) {
+              skipped++;
+              continue;
+            }
+            if (Math.abs(dbFrom.lat - dbTo.lat) < 1e-5 && Math.abs(dbFrom.lon - dbTo.lon) < 1e-5) {
+              skipped++;
+              continue;
+            }
+
+            flights.push({
+              id: "trip_" + trip.tripIndex + "_leg_" + i + "_" + Math.random().toString(36).slice(2, 6),
+              tripId: "trip_" + trip.tripIndex,
+              tripLegIndex: i,
+              tripLegCount: legCount,
+              code: legCount > 1 ? "Trip " + (trip.tripIndex + 1) + " • Leg " + (i + 1) + "/" + legCount : "Trip " + (trip.tripIndex + 1),
+              fromName: dbFrom.city,
+              fromCode: rawFrom,
+              fromCc: dbFrom.cc,
+              fromLat: dbFrom.lat,
+              fromLon: dbFrom.lon,
+              toName: dbTo.city,
+              toCode: rawTo,
+              toCc: dbTo.cc,
+              toLat: dbTo.lat,
+              toLon: dbTo.lon,
+              altitude: computeDynamicArcAltitude(dbFrom.lat, dbFrom.lon, dbTo.lat, dbTo.lon)
+            });
+          }
+        }
+
+        if (flights.length === 0) {
+          throw new Error("Could not resolve coordinates for any flights in your input.");
+        }
+
+        return { flights, skipped, canceledCount: 0, dynamicResolvedCount, tripCount: trips.length };
+      }
+
+      const METRO_CITY_ALIASES = {
+        "new york": "new york",
+        "newark": "new york",
+        "seoul": "seoul",
+        "tokyo": "tokyo"
+      };
+
+      function normalizeMetroCity(flight, side) {
+        const rawName = side === "to" ? flight && flight.toName : flight && flight.fromName;
+        const rawCode = side === "to" ? flight && flight.toCode : flight && flight.fromCode;
+        const code = String(rawCode || "").trim().toUpperCase();
+        const dbEntry = AIRPORT_DB[code];
+        const candidate = String(rawName || (dbEntry && dbEntry.city) || "").trim().toLowerCase();
+        if (!candidate) return "";
+        return METRO_CITY_ALIASES[candidate] || candidate;
+      }
+
+      function isSameCityAirportTransition(prevFlight, nextFlight) {
+        if (!prevFlight || !nextFlight) return false;
+        const prevCity = normalizeMetroCity(prevFlight, "to");
+        const nextCity = normalizeMetroCity(nextFlight, "from");
+        if (!prevCity || !nextCity || prevCity !== nextCity) return false;
+        const prevCc = String(prevFlight.toCc || "").trim().toUpperCase();
+        const nextCc = String(nextFlight.fromCc || "").trim().toUpperCase();
+        if (prevCc && nextCc && prevCc !== nextCc) return false;
+        return true;
       }
 
       function computeFlightArcLength(flight) {
@@ -1064,7 +1400,7 @@
             }
           }, 200);
           statusTimers.delete(box);
-        }, 3000);
+        }, 4000);
         statusTimers.set(box, timer);
       }
 
@@ -1079,8 +1415,9 @@
         .pointLat((d) => d.lat)
         .pointLng((d) => d.lon)
         .pointColor((d) => d.color || "#38bdf8")
-        .pointAltitude(0.018)
-        .pointRadius(0.32)(globeWrap);
+        .pointAltitude((d) => (typeof d.alt === "number" ? d.alt : 0.004))
+        .pointRadius((d) => (typeof d.radius === "number" ? d.radius : 0.32))
+        .pointsTransitionDuration(0)(globeWrap);
 
       const GLOBE_RADIUS = globe.getGlobeRadius();
       const globeControls = typeof globe.controls === "function" ? globe.controls() : null;
@@ -1095,16 +1432,6 @@
       const camera = globe.camera();
       const renderer = globe.renderer();
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      try {
-        const glCtx = renderer.getContext();
-        if (glCtx && typeof glCtx.getContextAttributes === "function") {
-          const attrs = glCtx.getContextAttributes();
-          if (attrs && attrs.preserveDrawingBuffer === false) {
-            // Note: Globe.gl creates the renderer internally; we also draw a software/frame
-            // fallback in draw9x16ExportFrame if WebGL buffer is cleared between frames.
-          }
-        }
-      } catch (_) {}
 
       function createStarField() {
         const starCount = 1400;
@@ -1143,7 +1470,6 @@
       rimLight.position.set(-160, -90, -140);
       scene.add(ambientLight, dirLight, rimLight);
 
-      // Unbranded A380-style widebody 3D aircraft (+Z forward, Y up)
       function createAirplaneMesh() {
         const group = new THREE.Group();
         group.name = "RecapAirplane";
@@ -1169,14 +1495,12 @@
           roughness: 0.18
         });
 
-        // Fuselage (+Z forward) without upper-deck hump
         const lowerBodyGeo = new THREE.CylinderGeometry(0.72, 0.68, 6.8, 18);
         lowerBodyGeo.rotateX(Math.PI / 2);
         const lowerBody = new THREE.Mesh(lowerBodyGeo, fuselageMat);
         lowerBody.position.set(0, 0, 0);
         group.add(lowerBody);
 
-        // Rounded nose cone
         const noseGeo = new THREE.SphereGeometry(0.72, 18, 14, 0, Math.PI * 2, 0, Math.PI / 2);
         noseGeo.rotateX(Math.PI / 2);
         noseGeo.scale(1.0, 0.96, 1.45);
@@ -1184,21 +1508,18 @@
         nose.position.set(0, 0, 3.35);
         group.add(nose);
 
-        // Cockpit windshield accent
         const cockpitGeo = new THREE.BoxGeometry(0.70, 0.16, 0.42);
         const cockpit = new THREE.Mesh(cockpitGeo, cockpitMat);
         cockpit.position.set(0, 0.28, 3.78);
         cockpit.rotation.x = 0.28;
         group.add(cockpit);
 
-        // Tapered rear tail cone
         const tailConeGeo = new THREE.ConeGeometry(0.68, 2.85, 18);
         tailConeGeo.rotateX(-Math.PI / 2);
         const tailCone = new THREE.Mesh(tailConeGeo, fuselageMat);
         tailCone.position.set(0, 0.02, -4.8);
         group.add(tailCone);
 
-        // Swept main wings (winglets removed)
         function buildWidebodyWing(side) {
           const wingGroup = new THREE.Group();
           const rootX = side * 0.42;
@@ -1223,7 +1544,6 @@
         group.add(buildWidebodyWing(1));
         group.add(buildWidebodyWing(-1));
 
-        // 4 under-wing turbofan engines (mounted flush under the swept wing)
         const engGeo = new THREE.CylinderGeometry(0.30, 0.27, 1.25, 14);
         engGeo.rotateX(Math.PI / 2);
         const engOffsets = [
@@ -1238,7 +1558,6 @@
           group.add(eng);
         });
 
-        // Horizontal tail stabilizers
         function buildTailStab(side) {
           const shape = new THREE.Shape();
           shape.moveTo(0, 0.45);
@@ -1256,7 +1575,6 @@
         group.add(buildTailStab(1));
         group.add(buildTailStab(-1));
 
-        // Tall swept vertical tail fin mounted on the rear tail cone
         const vFinShape = new THREE.Shape();
         vFinShape.moveTo(0, 0);
         vFinShape.lineTo(-1.85, 0);
@@ -1274,13 +1592,30 @@
       }
 
       const airplane = createAirplaneMesh();
+      airplane.traverse((obj) => {
+        if (obj.isMesh && obj.material) {
+          obj.material = obj.material.clone();
+          obj.material.transparent = true;
+          obj.material.opacity = 1;
+        }
+      });
       scene.add(airplane);
+
+      function setAirplaneOpacity(opacity) {
+        const clamped = Math.max(0, Math.min(1, opacity));
+        airplane.traverse((obj) => {
+          if (obj.isMesh && obj.material) {
+            obj.material.opacity = clamped;
+            obj.material.depthWrite = clamped > 0.92;
+          }
+        });
+        airplane.visible = clamped > 0.005;
+      }
 
       const pathsGroup = new THREE.Group();
       pathsGroup.name = "ProgressiveFlightPaths";
       scene.add(pathsGroup);
 
-      // Fuselage middle tube diameter is 2 * 0.68 = 1.36; half width = 0.68 (tube radius = 0.34 at scale 1.0)
       const FUSELAGE_HALF_WIDTH_RADIUS = 0.34;
 
       const completedPathMaterial = new THREE.MeshStandardMaterial({
@@ -1384,6 +1719,14 @@
         recenterProgress: 0,
         recenterStartDir: null,
         recenterStartAlt: null,
+        handoffActive: false,
+        handoffPhase: "none",
+        handoffProgress: 0,
+        handoffFromDir: null,
+        handoffToDir: null,
+        handoffFromFlight: null,
+        handoffToFlight: null,
+        handoffPlaneOpacity: 1,
         pausedCamDir: null,
         pausedCamAlt: null,
         panelCollapsed: false,
@@ -1405,61 +1748,146 @@
         recordTimerId: null
       };
 
+      function endpointCityGroupKey(name, code, cc) {
+        const cleanCode = String(code || "").trim().toUpperCase();
+        const dbEntry = cleanCode ? AIRPORT_DB[cleanCode] : null;
+        const resolvedName = String(name || (dbEntry && dbEntry.city) || cleanCode || "City").trim();
+        const resolvedCc = String(cc || (dbEntry && dbEntry.cc) || "").trim().toUpperCase();
+        const norm = normalizeCityKey(resolvedName, resolvedCc);
+        const aliasCity = METRO_CITY_ALIASES[norm.city] || norm.city || resolvedName.toLowerCase();
+        return aliasCity + "|" + resolvedCc;
+      }
+
       function buildCityList(flights) {
-        const map = new Map();
+        const groups = new Map();
+
+        const addEndpoint = (name, code, cc, lat, lon) => {
+          const cleanName = String(name || code || "City").trim();
+          const cleanCode = String(code || "").trim().toUpperCase();
+          const cleanCc = String(cc || "").trim().toUpperCase();
+          const groupKey = endpointCityGroupKey(cleanName, cleanCode, cleanCc);
+          const coordKey = lat.toFixed(3) + "|" + lon.toFixed(3) + "|" + cleanCode;
+
+          if (!groups.has(groupKey)) {
+            groups.set(groupKey, {
+              key: groupKey,
+              name: cleanName,
+              cc: cleanCc,
+              flag: countryCodeToFlag(cleanCc),
+              labelText: cleanName,
+              airports: new Map(),
+              lat,
+              lon,
+              el: null
+            });
+          }
+          const grp = groups.get(groupKey);
+          if (!grp.airports.has(coordKey)) {
+            grp.airports.set(coordKey, { lat, lon, code: cleanCode });
+          }
+        };
+
         flights.forEach((f) => {
-          const k1 = f.fromName + "|" + f.fromLat.toFixed(3) + "|" + f.fromLon.toFixed(3);
-          if (!map.has(k1)) {
-            map.set(k1, {
-              key: k1,
-              name: f.fromName,
-              flag: countryCodeToFlag(f.fromCc),
-              lat: f.fromLat,
-              lon: f.fromLon,
-              el: null
-            });
-          }
-          const k2 = f.toName + "|" + f.toLat.toFixed(3) + "|" + f.toLon.toFixed(3);
-          if (!map.has(k2)) {
-            map.set(k2, {
-              key: k2,
-              name: f.toName,
-              flag: countryCodeToFlag(f.toCc),
-              lat: f.toLat,
-              lon: f.toLon,
-              el: null
-            });
-          }
+          addEndpoint(f.fromName, f.fromCode, f.fromCc, f.fromLat, f.fromLon);
+          addEndpoint(f.toName, f.toCode, f.toCc, f.toLat, f.toLon);
         });
-        return Array.from(map.values());
+
+        const result = Array.from(groups.values());
+        result.forEach((grp) => {
+          const airportPoints = Array.from(grp.airports.values());
+          const centroid = computeEquidistantCityCentroid(airportPoints);
+          grp.lat = centroid.lat;
+          grp.lon = centroid.lon;
+          grp.labelText = grp.name;
+        });
+        return result;
+      }
+
+      let airportDots = [];
+
+      function rebuildAirportDots(flights) {
+        const dotMap = new Map();
+        const addDot = (name, code, cc, lat, lon) => {
+          const cleanCode = String(code || "").trim().toUpperCase();
+          const cleanCc = String(cc || "").trim().toUpperCase();
+          const groupKey = endpointCityGroupKey(name, cleanCode, cleanCc);
+          const dotKey = lat.toFixed(4) + "|" + lon.toFixed(4) + "|" + cleanCode;
+          if (!dotMap.has(dotKey)) {
+            dotMap.set(dotKey, {
+              key: dotKey,
+              groupKey,
+              lat,
+              lon
+            });
+          }
+        };
+
+        flights.forEach((f) => {
+          addDot(f.fromName, f.fromCode, f.fromCc, f.fromLat, f.fromLon);
+          addDot(f.toName, f.toCode, f.toCc, f.toLat, f.toLon);
+        });
+        airportDots = Array.from(dotMap.values());
       }
 
       let cities = buildCityList(state.flights);
-
+      rebuildAirportDots(state.flights);
       let lastPointsSignature = "";
+
+      function getAirportDotAltitude() {
+        const sliderScale = typeof PLANE_SCALE_REF === "number" && PLANE_SCALE_REF > 0
+          ? state.planeScale / PLANE_SCALE_REF
+          : 1;
+        const basePathDiameter = FUSELAGE_HALF_WIDTH_RADIUS * PLANE_SCALE_REF * 2;
+        const scaledDiameter = basePathDiameter * sliderScale;
+        return Math.max(0.0005, scaledDiameter / GLOBE_RADIUS);
+      }
+
+      let lastAppliedDotScale = 1;
+
+      function scalePointCylindersImmediate(sliderScale) {
+        const ratio = lastAppliedDotScale > 0 ? sliderScale / lastAppliedDotScale : sliderScale;
+        if (Math.abs(ratio - 1) < 1e-4) return;
+        scene.traverse((obj) => {
+          if (obj && obj.isMesh && obj.geometry && obj.geometry.type === "CylinderGeometry") {
+            const p = obj.parent;
+            if (p && p.position && p.position.length() > GLOBE_RADIUS * 0.85) {
+              obj.scale.y *= ratio;
+              obj.position.y *= ratio;
+            }
+          }
+        });
+        lastAppliedDotScale = sliderScale;
+      }
 
       function syncAirportPoints() {
         const statuses = computeCityStatuses();
         const revealed = statuses._revealedKeys || new Set();
-        const sigParts = [];
+        const sliderScale = typeof PLANE_SCALE_REF === "number" && PLANE_SCALE_REF > 0
+          ? state.planeScale / PLANE_SCALE_REF
+          : 1;
+        const dotAlt = getAirportDotAltitude();
+        const sigParts = [dotAlt.toFixed(6), sliderScale.toFixed(4)];
         const pts = [];
 
-        for (let i = 0; i < cities.length; i++) {
-          const c = cities[i];
-          if (!revealed.has(c.key)) continue;
-          const st = statuses.get(c.key) || "upcoming";
+        for (let i = 0; i < airportDots.length; i++) {
+          const dot = airportDots[i];
+          if (!revealed.has(dot.groupKey)) continue;
+          const st = statuses.get(dot.groupKey) || "upcoming";
           const color = st === "active" ? "#38bdf8" : "#22c55e";
-          sigParts.push(c.key + ":" + color);
+          sigParts.push(dot.key + ":" + color);
           pts.push({
-            lat: c.lat,
-            lon: c.lon,
-            color
+            lat: dot.lat,
+            lon: dot.lon,
+            color,
+            alt: dotAlt,
+            radius: 0.32 * sliderScale
           });
         }
 
         const sig = sigParts.join("|");
         if (sig === lastPointsSignature) return;
         lastPointsSignature = sig;
+        lastAppliedDotScale = sliderScale;
         globe.pointsData(pts);
       }
 
@@ -1518,6 +1946,7 @@
       function rebuildCityBadgeElements() {
         badgesLayer.innerHTML = "";
         cities = buildCityList(state.flights);
+        rebuildAirportDots(state.flights);
         lastPointsSignature = "";
         syncAirportPoints();
         renderFlightList();
@@ -1528,7 +1957,7 @@
           flagSpan.className = "flag";
           flagSpan.textContent = c.flag;
           const nameSpan = document.createElement("span");
-          nameSpan.textContent = c.name;
+          nameSpan.textContent = c.labelText || c.name;
           pill.appendChild(flagSpan);
           pill.appendChild(nameSpan);
           badgesLayer.appendChild(pill);
@@ -1557,8 +1986,8 @@
 
         for (let i = 0; i < state.currentIndex; i++) {
           const fl = state.flights[i];
-          const kFrom = fl.fromName + "|" + fl.fromLat.toFixed(3) + "|" + fl.fromLon.toFixed(3);
-          const kTo = fl.toName + "|" + fl.toLat.toFixed(3) + "|" + fl.toLon.toFixed(3);
+          const kFrom = endpointCityGroupKey(fl.fromName, fl.fromCode, fl.fromCc);
+          const kTo = endpointCityGroupKey(fl.toName, fl.toCode, fl.toCc);
           statusByKey.set(kFrom, "visited");
           statusByKey.set(kTo, "visited");
           revealedKeys.add(kFrom);
@@ -1567,8 +1996,8 @@
 
         const activeFlight = state.flights[state.currentIndex];
         if (activeFlight) {
-          const kFrom = activeFlight.fromName + "|" + activeFlight.fromLat.toFixed(3) + "|" + activeFlight.fromLon.toFixed(3);
-          const kTo = activeFlight.toName + "|" + activeFlight.toLat.toFixed(3) + "|" + activeFlight.toLon.toFixed(3);
+          const kFrom = endpointCityGroupKey(activeFlight.fromName, activeFlight.fromCode, activeFlight.fromCc);
+          const kTo = endpointCityGroupKey(activeFlight.toName, activeFlight.toCode, activeFlight.toCc);
           revealedKeys.add(kFrom);
           if (!state.hasStarted && state.currentIndex === 0 && state.flightProgress === 0) {
             statusByKey.set(kFrom, "active");
@@ -1593,7 +2022,7 @@
         const pos = latLonAltToVector3(lat, lon, altUnits, GLOBE_RADIUS);
         const normal = pos.clone().normalize();
         const viewVec = camera.position.clone().sub(pos).normalize();
-        const visible = normal.dot(viewVec) > -0.15;
+        const visible = normal.dot(viewVec) > 0.08;
 
         const projected = pos.clone().project(camera);
         const x = (projected.x * 0.5 + 0.5) * width;
@@ -1621,7 +2050,7 @@
         const isIdleStart = !state.hasStarted && state.currentIndex === 0 && state.flightProgress === 0;
         const firstFlight = state.flights[0];
         const startKey = firstFlight
-          ? firstFlight.fromName + "|" + firstFlight.fromLat.toFixed(3) + "|" + firstFlight.fromLon.toFixed(3)
+          ? endpointCityGroupKey(firstFlight.fromName, firstFlight.fromCode, firstFlight.fromCc)
           : null;
 
         cities.forEach((c) => {
@@ -1632,21 +2061,25 @@
           }
           const st = statuses.get(c.key) || "upcoming";
           c.el.className = "city-pill" + (st === "visited" ? " visited" : st === "active" ? " active" : "");
-          const pt = projectLatLonToScreen(c.lat, c.lon, 0.055, w, h);
+          const pt = projectLatLonToScreen(c.lat, c.lon, 0.032, w, h);
           if (!pt.visible) {
             c.el.style.opacity = "0";
-          } else {
-            let nearPlane = false;
-            if (planeScreen && !(isIdleStart && c.key === startKey)) {
-              const dx = pt.x - planeScreen.x;
-              const dy = (pt.y - 14) - planeScreen.y;
-              nearPlane = Math.hypot(dx, dy) < 62;
-            }
-            c.el.style.opacity = nearPlane ? "0.24" : "1";
-            c.el.style.zIndex = nearPlane ? "1" : st === "active" ? "8" : "4";
-            c.el.style.left = pt.x.toFixed(1) + "px";
-            c.el.style.top = pt.y.toFixed(1) + "px";
+            return;
           }
+
+          const rect = c.el.getBoundingClientRect();
+          const pillH = rect.height > 0 ? rect.height : 26;
+
+          let nearPlane = false;
+          if (planeScreen && !(isIdleStart && c.key === startKey)) {
+            const dx = pt.x - planeScreen.x;
+            const dy = (pt.y - pillH / 2) - planeScreen.y;
+            nearPlane = Math.hypot(dx, dy) < 62;
+          }
+          c.el.style.opacity = nearPlane ? "0.24" : "1";
+          c.el.style.zIndex = nearPlane ? "1" : st === "active" ? "8" : "4";
+          c.el.style.left = pt.x.toFixed(1) + "px";
+          c.el.style.top = pt.y.toFixed(1) + "px";
         });
       }
 
@@ -1693,23 +2126,36 @@
 
         const cur = state.flights[state.currentIndex];
         if (cur) {
-          const t = Math.max(0, Math.min(1, state.flightProgress));
-          const isIdleStart = !state.hasStarted && state.currentIndex === 0 && t === 0;
-          const pos = getArcPoint3D(cur, t, GLOBE_RADIUS);
+          let anchorFlight = cur;
+          let t = Math.max(0, Math.min(1, state.flightProgress));
+          if (state.handoffActive) {
+            if (state.handoffPhase === "fadeOut" && state.handoffFromFlight) {
+              anchorFlight = state.handoffFromFlight;
+              t = 1;
+            } else if (state.handoffPhase === "moveCam") {
+              anchorFlight = state.handoffToFlight || cur;
+              t = 0;
+            } else if (state.handoffPhase === "fadeIn" && state.handoffToFlight) {
+              anchorFlight = state.handoffToFlight;
+              t = 0;
+            }
+          }
+          const isIdleStart = (!state.hasStarted && state.currentIndex === 0 && t === 0) ||
+            (state.handoffActive && state.handoffPhase === "fadeIn");
+          const pos = getArcPoint3D(anchorFlight, t, GLOBE_RADIUS);
           const up = pos.clone().normalize();
 
-          // Clear surface clearance so the fuselage is never buried inside the globe
           const surfaceClearance = isIdleStart
             ? Math.max(2.6, 3.8 * state.planeScale)
             : Math.max(0.35, 0.72 * state.planeScale);
           const elevatedPos = pos.clone().addScaledVector(up, surfaceClearance);
 
           const nextT = Math.min(1, t + 0.015);
-          const nextPos = getArcPoint3D(cur, nextT, GLOBE_RADIUS);
+          const nextPos = getArcPoint3D(anchorFlight, nextT, GLOBE_RADIUS);
 
-          airplane.visible = true;
           airplane.scale.set(state.planeScale, state.planeScale, state.planeScale);
           airplane.position.copy(elevatedPos);
+          setAirplaneOpacity(state.handoffActive ? state.handoffPlaneOpacity : 1);
 
           const tangent = nextPos.clone().sub(pos);
           if (tangent.lengthSq() < 1e-6) {
@@ -1718,7 +2164,6 @@
           }
           if (tangent.lengthSq() > 1e-8) {
             tangent.normalize();
-            // Project tangent onto local horizontal plane
             const horiz = tangent.clone().sub(up.clone().multiplyScalar(tangent.dot(up)));
             if (horiz.lengthSq() < 1e-8) {
               horiz.copy(tangent);
@@ -1727,7 +2172,7 @@
             }
             let pitch = 0;
             if (isIdleStart) {
-              pitch = 0; // Parallel to the surface of the globe at initial/reset position
+              pitch = 0;
             } else {
               const rawPitch = Math.asin(Math.max(-1, Math.min(1, tangent.dot(up))));
               const maxPitch = 28 * DEG2RAD;
@@ -1757,7 +2202,6 @@
 
             if (needsRebuild) {
               clearActiveTrailMesh();
-              // Portion already completed turns green; leading portion near the plane stays light blue
               const splitT = Math.max(0, t - 0.14);
               if (splitT > 0.004) {
                 activeCompletedTrailMesh = buildArcTube(cur, 0, splitT, completedPathMaterial, tubeRadius);
@@ -1821,13 +2265,11 @@
         }
       }
 
-      // Camera stays strictly aligned with the center of the globe and the exact plane position,
-      // keeping both the plane and globe dead-center in the frame while the globe rotates underneath.
       function canManipulateScene() {
         return !state.isPlaying;
       }
 
-      const START_CAMERA_ALTITUDE = 1.4923; // Zoomed out by 10% from 1.3566
+      const START_CAMERA_ALTITUDE = 1.4923;
       const FLIGHT_CAMERA_ALTITUDE = START_CAMERA_ALTITUDE;
       const END_ZOOM_ALTITUDE = 3.35;
 
@@ -1843,7 +2285,7 @@
       }
 
       function setCameraOnGlobe(dir, alt) {
-        const clampedAlt = Math.max(0.55, alt);
+        const clampedAlt = Math.max(0.28, alt);
         const dist = GLOBE_RADIUS * (1 + clampedAlt);
         camera.position.copy(dir.clone().normalize().multiplyScalar(dist));
         camera.up.set(0, 1, 0);
@@ -1886,6 +2328,12 @@
         if (!dirMoved && !altMoved) {
           state.recenterActive = false;
           state.recenterProgress = 0;
+          state.handoffActive = false;
+          state.handoffPhase = "none";
+          state.handoffProgress = 0;
+          state.handoffFromDir = null;
+          state.handoffToDir = null;
+          state.handoffPlaneOpacity = 1;
           return;
         }
 
@@ -1901,12 +2349,6 @@
           globeWrap.classList.add("unlocked");
           const dir = latLonToUnitVector(state.freeLat, state.freeLon);
           setCameraOnGlobe(dir, state.freeAlt);
-          const _hintEl = document.getElementById("camera-mode-hint"); if (_hintEl) _hintEl.textContent =
-            state.isCompletedOrSkipped
-              ? "Camera Unlocked: Click + hold + drag to rotate, scroll or pinch to zoom."
-              : !state.hasStarted
-              ? "Ready at departure: Click Start to begin. Drag or zoom anytime."
-              : "Paused: Click + hold + drag to rotate, scroll or pinch to zoom.";
           return;
         }
 
@@ -1916,8 +2358,6 @@
         state.activePointerId = null;
 
         if (state.endZoomActive) {
-          const _hintEl = document.getElementById("camera-mode-hint"); if (_hintEl) _hintEl.textContent =
-            "Zooming out to full recap overview...";
           const dir = getLastDestinationAnchorDir();
           const eased = easeInOutCubic(Math.max(0, Math.min(1, state.endZoomProgress)));
           const alt = FLIGHT_CAMERA_ALTITUDE + (END_ZOOM_ALTITUDE - FLIGHT_CAMERA_ALTITUDE) * eased;
@@ -1929,9 +2369,27 @@
           return;
         }
 
+        if (state.handoffActive) {
+          const fromDir = state.handoffFromDir || getCurrentPlaneAnchorDir();
+          const toDir = state.handoffToDir || getCurrentPlaneAnchorDir();
+          let dir = fromDir;
+          if (state.handoffPhase === "fadeOut") {
+            dir = fromDir;
+          } else if (state.handoffPhase === "moveCam") {
+            const eased = easeInOutCubic(Math.max(0, Math.min(1, state.handoffProgress)));
+            dir = slerpUnitVectors(fromDir, toDir, eased);
+          } else if (state.handoffPhase === "fadeIn") {
+            dir = toDir;
+          }
+          setCameraOnGlobe(dir, FLIGHT_CAMERA_ALTITUDE);
+          const viewVec = unitVectorToLatLon(dir);
+          state.freeLat = viewVec.lat;
+          state.freeLon = viewVec.lon;
+          state.freeAlt = FLIGHT_CAMERA_ALTITUDE;
+          return;
+        }
+
         if (state.recenterActive) {
-          const _hintEl = document.getElementById("camera-mode-hint"); if (_hintEl) _hintEl.textContent =
-            "Recentering camera on aircraft...";
           const targetDir = getCurrentPlaneAnchorDir();
           const startDir = state.recenterStartDir || targetDir;
           const startAlt = typeof state.recenterStartAlt === "number" ? state.recenterStartAlt : state.freeAlt;
@@ -1945,9 +2403,6 @@
           state.freeAlt = alt;
           return;
         }
-
-        const _hintEl = document.getElementById("camera-mode-hint"); if (_hintEl) _hintEl.textContent =
-          "Animation running: Camera locked on aircraft center.";
 
         const cur = state.flights[state.currentIndex];
         if (!cur) return;
@@ -2046,7 +2501,7 @@
       }
 
       // -----------------------------------------------------------------------
-      // 6. Drag-to-Rotate & Scroll/Pinch Zoom (Strictly Click+Hold+Drag Only)
+      // 6. Drag-to-Rotate & Scroll/Pinch Zoom
       // -----------------------------------------------------------------------
       function forceEndDrag() {
         const releaseId = state.activePointerId;
@@ -2139,7 +2594,7 @@
       globeWrap.addEventListener("pointercancel", endPointerDrag, true);
       globeWrap.addEventListener("lostpointercapture", forceEndDrag, true);
       window.addEventListener("pointerup", endPointerDrag, true);
-      window.addEventListener("pointercancel", forceEndDrag, true);
+      window.addEventListener("pointercancel", endPointerDrag, true);
       window.addEventListener("mouseup", forceEndDrag, true);
       window.addEventListener("dragstart", (e) => {
         e.preventDefault();
@@ -2157,7 +2612,7 @@
           if (!canManipulateScene()) return;
           e.preventDefault();
           const delta = Math.sign(e.deltaY) * 0.16;
-          state.freeAlt = Math.max(1.15, Math.min(4.5, state.freeAlt + delta));
+          state.freeAlt = Math.max(0.35, Math.min(4.5, state.freeAlt + delta));
           applyCameraForFrame();
           updateCityBadgesDOM();
         },
@@ -2178,7 +2633,7 @@
           const dist = Math.hypot(dx, dy);
           if (lastTouchDist && dist > 0) {
             const scale = lastTouchDist / dist;
-            state.freeAlt = Math.max(1.15, Math.min(4.5, state.freeAlt * scale));
+            state.freeAlt = Math.max(0.35, Math.min(4.5, state.freeAlt * scale));
             applyCameraForFrame();
             updateCityBadgesDOM();
           }
@@ -2192,7 +2647,7 @@
       });
 
       // -----------------------------------------------------------------------
-      // 7. 9:16, 60 FPS MP4 Recording with Label & Overlay Parity
+      // 7. 9:16, 60 FPS MP4 Recording
       // -----------------------------------------------------------------------
       const EXPORT_W = 1080;
       const EXPORT_H = 1920;
@@ -2246,13 +2701,10 @@
           offsetY = (EXPORT_H - drawH) / 2;
         }
 
-        // Ensure WebGL frame is freshly rendered right before sampling so
-        // preserveDrawingBuffer=false never yields a cleared/black canvas.
         try {
           renderer.render(scene, camera);
         } catch (_) {}
 
-        // Lift exposure/contrast slightly on the export canvas to counter H.264/MP4 crushing
         ctx.filter = "brightness(1.22) contrast(0.92) saturate(1.08)";
         try {
           ctx.drawImage(srcCanvas, 0, 0, srcW, srcH, offsetX, offsetY, drawW, drawH);
@@ -2262,13 +2714,14 @@
 
         const statuses = computeCityStatuses();
         const revealed = statuses._revealedKeys || new Set();
+
         cities.forEach((c) => {
           if (!revealed.has(c.key)) return;
           const st = statuses.get(c.key) || "upcoming";
-          const pos = latLonAltToVector3(c.lat, c.lon, 0.02, GLOBE_RADIUS);
+          const pos = latLonAltToVector3(c.lat, c.lon, 0.032, GLOBE_RADIUS);
           const normal = pos.clone().normalize();
           const viewVec = camera.position.clone().sub(pos).normalize();
-          if (normal.dot(viewVec) <= -0.15) return;
+          if (normal.dot(viewVec) <= 0.08) return;
 
           const proj = pos.clone().project(camera);
           if (proj.z >= 1) return;
@@ -2276,14 +2729,16 @@
           const sx = offsetX + (proj.x * 0.5 + 0.5) * drawW;
           const sy = offsetY + (-proj.y * 0.5 + 0.5) * drawH;
 
-          const labelText = (c.flag || "🌍") + " " + c.name;
+          const displayName = c.labelText || c.name;
+          const labelText = (c.flag || "🌍") + " " + displayName;
           ctx.font = "600 26px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
           const textW = ctx.measureText(labelText).width;
           const padX = 22;
           const pillW = textW + padX * 2;
           const pillH = 48;
+
           const px = sx - pillW / 2;
-          const py = sy - pillH - 10;
+          const py = sy - 10 - pillH;
 
           ctx.fillStyle =
             st === "active"
@@ -2306,7 +2761,7 @@
 
           ctx.fillStyle = "#ffffff";
           ctx.textBaseline = "middle";
-          ctx.fillText(labelText, px + padX, py + pillH / 2 + 1);
+          ctx.fillText(labelText, px + 22, py + pillH / 2 + 1);
         });
 
         if (state.showOverlay) {
@@ -2430,7 +2885,6 @@
         state.isRecording = true;
         state.recordAutoStopOnEndZoom = true;
 
-        // Reset to beginning and start the full animation for recording
         resetToBeginningIdle();
         if (state.flights.length > 0) {
           state.hasStarted = true;
@@ -2555,7 +3009,7 @@
         updateProgressOverlay();
       });
 
-      const PLANE_SCALE_REF = 0.66; // 0.66x legacy scale == 1.00x calibrated scale
+      const PLANE_SCALE_REF = 0.66;
       const planeSizeSlider = document.getElementById("slider-plane-size");
       const planeSizeValue = document.getElementById("plane-size-value");
 
@@ -2567,6 +3021,9 @@
         planeSizeValue.textContent = clamped.toFixed(2) + "x";
         airplane.scale.set(actualScale, actualScale, actualScale);
         syncGlobeArcsAndAirplane();
+        scalePointCylindersImmediate(clamped);
+        lastPointsSignature = "";
+        syncAirportPoints();
       }
 
       planeSizeSlider.addEventListener("input", (e) => {
@@ -2577,13 +3034,68 @@
 
       applyCalibratedPlaneScale(parseFloat(planeSizeSlider.value) || 1.0);
 
-      function applyImportedFlights(flights, skippedCount, canceledCount, sourceLabel) {
+      function flightsToManualText(flights) {
+        if (!Array.isArray(flights) || flights.length === 0) return "";
+        const trips = [];
+        let currentTrip = null;
+
+        flights.forEach((f) => {
+          const fromCode = (f.fromCode || f.fromName || "").toUpperCase();
+          const toCode = (f.toCode || f.toName || "").toUpperCase();
+          const isContinuation =
+            currentTrip &&
+            f.tripId &&
+            currentTrip.tripId === f.tripId &&
+            currentTrip.codes[currentTrip.codes.length - 1] === fromCode;
+
+          if (isContinuation) {
+            currentTrip.codes.push(toCode);
+          } else {
+            currentTrip = { tripId: f.tripId || null, codes: [fromCode, toCode] };
+            trips.push(currentTrip);
+          }
+        });
+
+        return trips.map((t) => t.codes.join(",")).join("\n");
+      }
+
+      function syncManualEntryFromLoadedFlights() {
+        const area = document.getElementById("csv-paste-area");
+        if (!area) return;
+        area.value = flightsToManualText(state.flights);
+      }
+
+      function setFlightInputMode(mode) {
+        const isManual = mode === "manual";
+        const importPane = document.getElementById("import-mode-pane");
+        const manualPane = document.getElementById("manual-mode-pane");
+        const btnImport = document.getElementById("btn-mode-import");
+        const btnManual = document.getElementById("btn-mode-manual");
+
+        if (importPane) importPane.style.display = isManual ? "none" : "block";
+        if (manualPane) manualPane.style.display = isManual ? "flex" : "none";
+        if (btnImport) {
+          btnImport.classList.toggle("active", !isManual);
+          btnImport.setAttribute("aria-selected", String(!isManual));
+        }
+        if (btnManual) {
+          btnManual.classList.toggle("active", isManual);
+          btnManual.setAttribute("aria-selected", String(isManual));
+        }
+        if (isManual) {
+          syncManualEntryFromLoadedFlights();
+        }
+      }
+
+      function applyImportedFlights(flights, skippedCount, canceledCount, dynamicResolvedCount, sourceLabel) {
         state.flights = prepareFlights(flights);
         rebuildCityBadgeElements();
-      syncPlayPauseButtonLabel();
+        syncManualEntryFromLoadedFlights();
+        syncPlayPauseButtonLabel();
         renderFlightList();
         resetToBeginningIdle();
         const notes = [];
+        if (dynamicResolvedCount > 0) notes.push(dynamicResolvedCount + " looked up automatically");
         if (canceledCount > 0) notes.push(canceledCount + " canceled excluded");
         if (skippedCount > 0) notes.push(skippedCount + " invalid/missing skipped");
         setStatus(
@@ -2597,35 +3109,40 @@
         );
       }
 
-      document.getElementById("csv-file-input").addEventListener("change", (e) => {
+      document.getElementById("csv-file-input").addEventListener("change", async (e) => {
         const file = e.target.files && e.target.files[0];
         if (!file) return;
-        const reader = new FileReader();
-        reader.onload = () => {
-          try {
-            const parsed = parseFlightsFromCsvText(String(reader.result || ""));
-            applyImportedFlights(parsed.flights, parsed.skipped, parsed.canceledCount, file.name);
-          } catch (err) {
-            setStatus(err && err.message ? err.message : "Failed to parse CSV file.", "error", "import");
-          }
-        };
-        reader.onerror = () => setStatus("Could not read selected CSV file.", "error", "import");
-        reader.readAsText(file);
+        try {
+          const text = await file.text();
+          const parsed = await parseFlightsFromCsvText(text, (msg) => setStatus(msg, "ok", "import"));
+          applyImportedFlights(parsed.flights, parsed.skipped, parsed.canceledCount, parsed.dynamicResolvedCount, file.name);
+        } catch (err) {
+          setStatus(err && err.message ? err.message : "Failed to parse CSV file.", "error", "import");
+        }
         e.target.value = "";
       });
 
-      document.getElementById("btn-import-paste").addEventListener("click", () => {
+      document.getElementById("btn-mode-import").addEventListener("click", () => setFlightInputMode("import"));
+      document.getElementById("btn-mode-manual").addEventListener("click", () => setFlightInputMode("manual"));
+
+      document.getElementById("btn-import-paste").addEventListener("click", async () => {
         const raw = document.getElementById("csv-paste-area").value;
         try {
-          const parsed = parseFlightsFromCsvText(raw);
-          applyImportedFlights(parsed.flights, parsed.skipped, parsed.canceledCount, "pasted CSV");
+          const parsed = await parseManualTripsText(raw, (msg) => setStatus(msg, "ok", "import"));
+          applyImportedFlights(
+            parsed.flights,
+            parsed.skipped,
+            parsed.canceledCount,
+            parsed.dynamicResolvedCount,
+            parsed.tripCount + (parsed.tripCount === 1 ? " trip" : " trips")
+          );
         } catch (err) {
-          setStatus(err && err.message ? err.message : "Failed to parse pasted CSV.", "error", "import");
+          setStatus(err && err.message ? err.message : "Failed to parse manual trips.", "error", "import");
         }
       });
 
       document.getElementById("btn-reset-default").addEventListener("click", () => {
-        applyImportedFlights(DEFAULT_FLIGHTS, 0, 0, "default routes");
+        applyImportedFlights(DEFAULT_FLIGHTS, 0, 0, 0, "default routes");
       });
 
       function computeCropRect() {
@@ -2679,6 +3196,9 @@
 
       window.addEventListener("resize", () => {
         globe.width(window.innerWidth).height(window.innerHeight);
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        camera.aspect = window.innerWidth / Math.max(1, window.innerHeight);
+        camera.updateProjectionMatrix();
         updateCityBadgesDOM();
         updateCropPreviewFrame();
       });
@@ -2722,6 +3242,38 @@
             }
           }
           applyCameraForFrame();
+        } else if (state.handoffActive) {
+          if (state.handoffPhase === "fadeOut") {
+            state.handoffProgress += dtSec * 2.4 * state.speed;
+            const p = Math.min(1, state.handoffProgress);
+            state.handoffPlaneOpacity = 1 - easeInOutCubic(p);
+            if (p >= 1) {
+              state.handoffPhase = "moveCam";
+              state.handoffProgress = 0;
+              state.handoffPlaneOpacity = 0;
+            }
+          } else if (state.handoffPhase === "moveCam") {
+            state.handoffProgress += dtSec * 0.9 * state.speed;
+            const p = Math.min(1, state.handoffProgress);
+            if (p >= 1) {
+              state.handoffPhase = "fadeIn";
+              state.handoffProgress = 0;
+              state.handoffPlaneOpacity = 0;
+            }
+          } else if (state.handoffPhase === "fadeIn") {
+            state.handoffProgress += dtSec * 2.4 * state.speed;
+            const p = Math.min(1, state.handoffProgress);
+            state.handoffPlaneOpacity = easeInOutCubic(p);
+            if (p >= 1) {
+              state.handoffActive = false;
+              state.handoffPhase = "none";
+              state.handoffProgress = 0;
+              state.handoffFromFlight = null;
+              state.handoffToFlight = null;
+              state.handoffPlaneOpacity = 1;
+            }
+          }
+          applyCameraForFrame();
         } else if (state.recenterActive) {
           state.recenterProgress += dtSec * 0.72 * state.speed;
           if (state.recenterProgress >= 1) {
@@ -2735,6 +3287,7 @@
           const angularStep = dtSec * state.speed * CONSTANT_PLANE_SPEED_RAD_PER_SEC;
           state.flightProgress += angularStep / arcLen;
           if (state.flightProgress >= 1) {
+            const prevFlight = state.flights[state.currentIndex];
             state.currentIndex++;
             if (state.currentIndex >= state.flights.length) {
               state.currentIndex = state.flights.length - 1;
@@ -2744,6 +3297,26 @@
               renderFlightList();
             } else {
               state.flightProgress = 0;
+              const nextFlight = state.flights[state.currentIndex];
+              const prevArrDir = prevFlight ? latLonToUnitVector(prevFlight.toLat, prevFlight.toLon) : null;
+              const nextDepDir = nextFlight ? latLonToUnitVector(nextFlight.fromLat, nextFlight.fromLon) : null;
+              const sameCityAirport = isSameCityAirportTransition(prevFlight, nextFlight);
+              const isDisconnected =
+                prevFlight &&
+                nextFlight &&
+                !sameCityAirport &&
+                (prevFlight.toCode !== nextFlight.fromCode ||
+                  (prevArrDir && nextDepDir && prevArrDir.angleTo(nextDepDir) > 0.02));
+              if (isDisconnected && prevArrDir && nextDepDir) {
+                state.handoffActive = true;
+                state.handoffPhase = "fadeOut";
+                state.handoffProgress = 0;
+                state.handoffFromDir = prevArrDir;
+                state.handoffToDir = nextDepDir;
+                state.handoffFromFlight = prevFlight;
+                state.handoffToFlight = nextFlight;
+                state.handoffPlaneOpacity = 1;
+              }
             }
             renderFlightList();
           }
